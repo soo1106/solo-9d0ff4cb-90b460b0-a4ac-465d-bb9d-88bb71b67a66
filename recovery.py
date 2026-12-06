@@ -10,6 +10,13 @@ back and the current prices and adjustment ledger are left untouched.
 The sample database allows only one successful undo.  Re-submitting the same
 batch returns the first successful result from the cache; any other batch is
 rejected afterwards.
+
+A shift close-of-books (see ``closing.py``) adds a hard cutoff: once a close
+is saved at cutoff batch C, every batch with id <= C is frozen and undoing it
+is rejected with 409 — including an undo whose provisional phase started
+before the close and only reaches its effective transaction afterwards.  A
+cached first-success receipt still wins, so re-submitting an already undone
+batch keeps returning its original result.
 """
 from __future__ import annotations
 
@@ -88,6 +95,22 @@ def _record_attempt(
     )
 
 
+def _cutoff_rejection(conn: sqlite3.Connection, batch_id: int) -> db.ValidationError | None:
+    """Batches at or before a close-of-books cutoff can no longer be undone."""
+    cutoff = db.current_cutoff(conn)
+    if cutoff is not None and batch_id <= cutoff:
+        return db.ValidationError(
+            f"批次 #{batch_id} 已包含在截止批次 #{cutoff} 的关账中，"
+            "关账截止点及之前的调价不能再撤销。",
+            details={
+                "batch_id": batch_id,
+                "current_cutoff_batch_id": cutoff,
+            },
+            http_status=409,
+        )
+    return None
+
+
 def undo_batch(
     db_path: str | os.PathLike[str],
     batch_id: int,
@@ -113,7 +136,12 @@ def undo_batch(
             raise db.ValidationError(
                 f"批次 #{batch_id} 已撤销。", http_status=409
             )
+        # A cached successful undo is always replayed as its original receipt,
+        # even when the batch later falls inside a close-of-books cutoff.
         if _cached_result(conn, batch_id) is None:
+            blocked = _cutoff_rejection(conn, batch_id)
+            if blocked is not None:
+                raise blocked
             already = _success_record(conn)
             if already is not None:
                 raise db.ValidationError(
@@ -150,6 +178,13 @@ def undo_batch(
                     message=cached["cache_note"], result=cached,
                 )
                 return {**cached, "attempt_id": attempt_id}, 200
+
+            # Re-evaluate the close-of-books cutoff inside the effective
+            # transaction: an undo that started before a concurrent close is
+            # judged against the cutoff the moment it takes effect.
+            blocked = _cutoff_rejection(conn, batch_id)
+            if blocked is not None:
+                raise blocked
 
             if batch["status"] != "committed":
                 raise db.ValidationError("批次状态已变化，不能撤销。", http_status=409)

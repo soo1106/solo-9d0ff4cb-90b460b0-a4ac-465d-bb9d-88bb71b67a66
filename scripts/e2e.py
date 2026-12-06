@@ -15,7 +15,10 @@ Scenarios (run on one fresh sample database, in this order):
                  batch be undone successfully.
 
 `rollback` does not consume the one-success allowance, so both scenarios fit in
-a single fresh database.
+a single fresh database.  The `closing` scenario performs its own successful
+undo and therefore needs a fresh sample database on its own:
+
+    python3 scripts/e2e.py http://127.0.0.1:8000 closing
 """
 from __future__ import annotations
 
@@ -131,6 +134,74 @@ def scenario_success() -> None:
     print("HTTP", code, rejected.get("error"))
 
 
+def scenario_closing() -> None:
+    """Close-of-books flow, meant to run on a FRESH sample database."""
+    _, state = call("GET", "/api/state")
+    show("关账前", state)
+
+    # 1. Undo batch 2 first, then close at batch 3: the frozen table must
+    #    reflect the successful undo (batch 2 skipped during replay).
+    code, undo = call("POST", "/api/undo/2")
+    print("\n== 先撤销批次 #2 ==")
+    if undo.get("status") not in ("success", "cached"):
+        print("HTTP", code, "（本库已无法再成功撤销；请用新库重跑 closing 场景）", undo.get("error"))
+        return
+    print("HTTP", code, undo.get("status"), "·", undo.get("message"))
+
+    code, body = call("POST", "/api/closing", {"cutoff_batch_id": 3})
+    print("\n== 以批次 #3 为截止点关账（撤销结果须反映到价目表） ==")
+    print("HTTP", code, json.dumps(
+        {k: body.get(k) for k in ("status", "cutoff_batch_id", "product_count", "message")},
+        ensure_ascii=False, indent=2))
+    for row in body.get("price_list", []):
+        print(f"  {row['name']:<14} {yuan(row['price_cents']):>9}")
+
+    # 2. Re-post the same cutoff: cached original table.
+    code, cached = call("POST", "/api/closing", {"cutoff_batch_id": 3})
+    print("\n== 同截止批次重交 ==")
+    print("HTTP", code, cached.get("status"), cached.get("message"))
+    same = cached.get("price_list") == body.get("price_list")
+    print("  价目表与首次关账完全一致：", same)
+
+    # 3. A smaller cutoff must be rejected; the close point never moves back.
+    code, backward = call("POST", "/api/closing", {"cutoff_batch_id": 1})
+    print("\n== 尝试把截止点回退到 #1 ==")
+    print("HTTP", code, backward.get("error"))
+
+    # 4. Undo a batch at or before the cutoff is now frozen out.
+    code, frozen = call("POST", "/api/undo/1")
+    print("\n== 关账后撤销截止点内的批次 #1 ==")
+    print("HTTP", code, frozen.get("error"))
+
+    # 5. Pricing continues; a post-cutoff batch is governed by the normal
+    #    undo rules (here the sample DB's one-success allowance is already
+    #    spent by batch 2, so it is rejected by that rule, not by the close).
+    code, created = call("POST", "/api/batches", {
+        "title": "关账后调价 · 键盘涨价",
+        "mode": "increase", "product_ids": [4], "amount_cents": 1100,
+    })
+    new_id = created.get("batch_id")
+    print(f"\n== 关账后继续调价（新批次 #{new_id}） ==")
+    print("HTTP", code)
+    code, undo2 = call("POST", f"/api/undo/{new_id}")
+    print(f"撤销截止点之后的批次 #{new_id}：HTTP", code,
+          undo2.get("status") or undo2.get("error"))
+    print("  （该批次在截止点之后，按原撤销规则处理；本样例库成功额度已被 #2 用掉）")
+
+    # 5b. The cutoff boundary itself is still the hard freeze line.
+    code, at_cutoff = call("POST", "/api/undo/3")
+    print(f"撤销恰在截止点上的批次 #3：HTTP", code, at_cutoff.get("error"))
+
+    # 6. A new close advances the cutoff forward.
+    code, advanced = call("POST", "/api/closing", {"cutoff_batch_id": new_id})
+    print("\n== 再次关账，截止点推进到 #%s ==" % new_id)
+    print("HTTP", code, advanced.get("status"), "cutoff =", advanced.get("cutoff_batch_id"))
+    code, listing = call("GET", "/api/closings")
+    print("  已保存关账：", [c["cutoff_batch_id"] for c in listing["closings"]])
+    _, after = call("GET", "/api/state")
+    show("最终状态", after)
+
+
 def main() -> None:
     _, state = call("GET", "/api/state")
     print("server:", BASE)
@@ -140,6 +211,8 @@ def main() -> None:
         scenario_rollback()
     if SCENARIO in ("all", "success"):
         scenario_success()
+    if SCENARIO in ("all", "closing"):
+        scenario_closing()
 
     _, attempts = call("GET", "/api/undo-attempts")
     print("\n== 恢复操作记录（独立审计表）==")

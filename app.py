@@ -10,6 +10,7 @@ from flask import Flask, jsonify, request, render_template, redirect, url_for, f
 
 import db
 import recovery
+import closing
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -40,7 +41,11 @@ def create_app(test_config: dict | None = None) -> Flask:
     def database() -> str:
         return app.config["DATABASE"]
 
-    def render_index(undo_result: dict | None = None, batch_id: int | None = None):
+    def render_index(
+        undo_result: dict | None = None,
+        batch_id: int | None = None,
+        closing_result: dict | None = None,
+    ):
         snapshot = db.state_snapshot(database())
         # Only expose the first successful undo result from the cache; a
         # cached re-submission must show the same before/after numbers.
@@ -51,6 +56,9 @@ def create_app(test_config: dict | None = None) -> Flask:
             undo_success_batch_id=snapshot["undo_success_batch_id"],
             attempts=recovery.undo_attempts(database()),
             undo_result=undo_result,
+            current_cutoff_batch_id=snapshot["current_cutoff_batch_id"],
+            closings=snapshot["closings"],
+            closing_result=closing_result,
         )
 
     # ---- HTML pages -----------------------------------------------------
@@ -120,6 +128,25 @@ def create_app(test_config: dict | None = None) -> Flask:
         flash(result.get("cache_note") or result.get("message", ""), category)
         return render_index(undo_result=result, batch_id=batch_id)
 
+    @app.post("/closing")
+    def submit_closing():
+        try:
+            cutoff = db.parse_batch_id(request.form.get("cutoff_batch_id"))
+            result, _status = closing.close_books(database(), cutoff)
+        except db.ValidationError as exc:
+            flash(exc.message, "error")
+            if exc.details.get("negative_prices"):
+                for item in exc.details["negative_prices"]:
+                    flash(
+                        f"{item['name']}（{item['sku']}）重算后为 "
+                        f"{item['price_cents']} 分（负数）。",
+                        "error",
+                    )
+            return render_index()
+        category = "info" if result["status"] == "cached" else "success"
+        flash(result["message"], category)
+        return render_index(closing_result=result)
+
     # ---- JSON API, useful for scripting and the test suite --------------
     @app.get("/api/state")
     def api_state():
@@ -160,6 +187,21 @@ def create_app(test_config: dict | None = None) -> Flask:
         except db.ValidationError as exc:
             return jsonify({"error": exc.message, **exc.details}), exc.http_status
         return jsonify(result), status
+
+    @app.post("/api/closing")
+    def api_closing():
+        payload = request.get_json(silent=True) or {}
+        try:
+            result, status = closing.close_books(
+                database(), payload.get("cutoff_batch_id")
+            )
+        except db.ValidationError as exc:
+            return jsonify({"error": exc.message, **exc.details}), exc.http_status
+        return jsonify(result), status
+
+    @app.get("/api/closings")
+    def api_closings():
+        return jsonify({"closings": db.state_snapshot(database())["closings"]})
 
     @app.get("/api/undo-attempts")
     def api_attempts():

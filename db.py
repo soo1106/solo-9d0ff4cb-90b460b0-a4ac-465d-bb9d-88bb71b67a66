@@ -65,6 +65,17 @@ CREATE TABLE IF NOT EXISTS undo_attempts (
     created_at TEXT NOT NULL
 );
 
+-- Shift close-of-books.  Each row freezes the whole price list computed from
+-- the instructions still effective at (and before) one cutoff batch.  The
+-- primary key makes re-posting the same cutoff idempotent, and application
+-- logic only ever inserts a larger cutoff, so the close point moves forward.
+CREATE TABLE IF NOT EXISTS closings (
+    cutoff_batch_id INTEGER PRIMARY KEY REFERENCES batches(id),
+    price_list_json TEXT NOT NULL,
+    product_count INTEGER NOT NULL CHECK (product_count >= 0),
+    created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_adjustments_batch ON adjustments(batch_id, id);
 CREATE INDEX IF NOT EXISTS idx_batches_status ON batches(status, id);
 """
@@ -438,6 +449,10 @@ def state_snapshot(db_path: str | os.PathLike[str]) -> dict[str, Any]:
         product_rows = products(conn)
         prices = replay_prices(conn)
         result = conn.execute("SELECT batch_id FROM undo_results LIMIT 1").fetchone()
+        cutoff_row = conn.execute(
+            "SELECT MAX(cutoff_batch_id) AS c FROM closings"
+        ).fetchone()
+        cutoff = cutoff_row["c"] if cutoff_row is not None else None
         return {
             "products": [
                 {
@@ -451,6 +466,8 @@ def state_snapshot(db_path: str | os.PathLike[str]) -> dict[str, Any]:
             ],
             "batches": fetch_batches(conn),
             "undo_success_batch_id": result["batch_id"] if result else None,
+            "current_cutoff_batch_id": cutoff,
+            "closings": list_closings(conn),
         }
     finally:
         conn.close()
@@ -489,3 +506,33 @@ def latest_batches_after(conn: sqlite3.Connection, batch_id: int) -> list[dict[s
             (batch_id,),
         )
     ]
+
+
+# ---- Shift close-of-books --------------------------------------------------
+def current_cutoff(conn: sqlite3.Connection) -> int | None:
+    """The latest close-of-books cutoff batch id, or ``None`` if never closed."""
+    row = conn.execute("SELECT MAX(cutoff_batch_id) AS c FROM closings").fetchone()
+    return row["c"] if row is not None and row["c"] is not None else None
+
+
+def _closing_from_row(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "cutoff_batch_id": row["cutoff_batch_id"],
+        "created_at": row["created_at"],
+        "product_count": row["product_count"],
+        "price_list": json.loads(row["price_list_json"]),
+    }
+
+
+def closing_by_cutoff(conn: sqlite3.Connection, cutoff_batch_id: int) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM closings WHERE cutoff_batch_id = ?", (cutoff_batch_id,)
+    ).fetchone()
+    return _closing_from_row(conn, row) if row is not None else None
+
+
+def list_closings(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM closings ORDER BY cutoff_batch_id"
+    ).fetchall()
+    return [_closing_from_row(conn, row) for row in rows]

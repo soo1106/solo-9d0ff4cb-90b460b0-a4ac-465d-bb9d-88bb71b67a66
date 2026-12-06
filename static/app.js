@@ -27,4 +27,14 @@
       }
     });
   });
+
+  const closingForm = document.getElementById("closing-form");
+  if (closingForm) {
+    closingForm.addEventListener("submit", (event) => {
+      const question = closingForm.dataset.confirm || "确定关账？";
+      if (!window.confirm(question)) {
+        event.preventDefault();
+      }
+    });
+  }
 })();

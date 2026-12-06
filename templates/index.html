@@ -19,6 +19,13 @@
       样例库可成功撤销一批
     {% endif %}
   </div>
+  <div class="status-pill {{ 'ok' if current_cutoff_batch_id else 'warn' }}">
+    {% if current_cutoff_batch_id %}
+      已关账至批次 #{{ current_cutoff_batch_id }}
+    {% else %}
+      尚未关账
+    {% endif %}
+  </div>
 </header>
 
 {% with messages = get_flashed_messages(with_categories=true) %}
@@ -79,6 +86,34 @@
   {% elif undo_result.status == 'rejected' %}
     <span class="badge muted-badge">已拒绝</span>
   {% endif %}
+</section>
+{% endif %}
+
+{% if closing_result %}
+<section class="card result-card result-success">
+  <h2>
+    关账结果 · 截止批次 #{{ closing_result.cutoff_batch_id }}
+    {% if closing_result.status == 'cached' %}<span class="badge info">缓存回执</span>{% endif %}
+  </h2>
+  <p class="result-message">{{ closing_result.message }}</p>
+  <p class="muted small">保存时间：{{ closing_result.created_at }} · 共 {{ closing_result.product_count }} 个商品</p>
+  <table class="prices">
+    <thead><tr><th>商品</th><th>编码</th><th>基础价</th><th>关账保存价</th><th>较基础价</th></tr></thead>
+    <tbody>
+      {% for row in closing_result.price_list %}
+        {% set diff = row.price_cents - row.base_price_cents %}
+        <tr>
+          <td>{{ row.name }}</td>
+          <td class="sku">{{ row.sku }}</td>
+          <td class="muted">{{ row.base_price_cents | cents }}</td>
+          <td class="strong">{{ row.price_cents | cents }}</td>
+          <td class="{{ 'delta-up' if diff > 0 else ('delta-down' if diff < 0 else 'muted') }}">
+            {{ diff | signed_cents }}
+          </td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
 </section>
 {% endif %}
 
@@ -149,6 +184,54 @@
 </main>
 
 <section class="card">
+  <h2>交班关账 <span class="muted small">（选一个流水批次作为截止点，固化整张价目表）</span></h2>
+  <form method="post" action="{{ url_for('submit_closing') }}" class="form" id="closing-form"
+        data-confirm="确定以所选批次为截止点关账？截止点及之前的调价之后将不能撤销。">
+    <div class="row">
+      <label class="field">
+        <span>截止流水批次</span>
+        <select name="cutoff_batch_id" required>
+          {% for b in batches %}
+            <option value="{{ b.id }}"
+                {{ 'disabled' if current_cutoff_batch_id and b.id <= current_cutoff_batch_id else '' }}>
+              #{{ b.id }}《{{ b.title }}》{{ '（已在关账截止点内）' if current_cutoff_batch_id and b.id <= current_cutoff_batch_id else '' }}
+            </option>
+          {% endfor %}
+        </select>
+      </label>
+      <div class="field">
+        <span>&nbsp;</span>
+        <button type="submit" class="btn primary">确认关账</button>
+      </div>
+    </div>
+    <p class="hint">
+      关账生效时按截至该批仍有效的调价指令（已撤销批次自动跳过）重算整张价目表，并与截止批次一起保存。
+      截止点只能往后推进：重交已关账批次返回原表，选择更早的批次会被拒绝；关账失败时沿用已有结果。
+    </p>
+  </form>
+  {% if closings %}
+  <div class="closing-list">
+    <h3 class="muted small">已保存的关账</h3>
+    <table class="prices">
+      <thead><tr><th>截止批次</th><th>商品数</th><th>保存时间</th><th>固化价目（元）</th></tr></thead>
+      <tbody>
+        {% for c in closings %}
+          <tr>
+            <td class="strong">#{{ c.cutoff_batch_id }}</td>
+            <td>{{ c.product_count }}</td>
+            <td class="muted">{{ c.created_at }}</td>
+            <td class="sku">
+              {% for row in c.price_list %}{{ row.name }} {{ row.price_cents | cents }}{% if not loop.last %} · {% endif %}{% endfor %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+
+<section class="card">
   <h2>调价流水</h2>
   <p class="muted small">只增不删：撤销会把批次标记为 revoked，并跳过该批次重放其余已提交批次。</p>
   <div class="batch-list">
@@ -161,6 +244,9 @@
             <span class="badge {{ 'ok' if b.status == 'committed' else 'muted-badge' }}">
               {{ '已提交' if b.status == 'committed' else '已撤销' }}
             </span>
+            {% if current_cutoff_batch_id and b.id <= current_cutoff_batch_id %}
+              <span class="badge closing-badge">已关账冻结</span>
+            {% endif %}
             {% if b.seeded %}<span class="badge seed">样例</span>{% endif %}
           </div>
           <div class="batch-meta">
@@ -185,6 +271,11 @@
           {% endfor %}
         </ul>
         {% if b.status == 'committed' %}
+          {% if current_cutoff_batch_id and b.id <= current_cutoff_batch_id %}
+            <p class="hint frozen-note">
+              该批次已包含在截止批次 #{{ current_cutoff_batch_id }} 的关账中，不能再撤销。
+            </p>
+          {% else %}
           <form method="post" action="{{ url_for('undo', batch_id=b.id) }}"
                 class="undo-form"
                 data-confirm="确定撤销批次 #{{ b.id }}？将按生效时已提交的记录重算其余调价。">
@@ -194,6 +285,7 @@
             </label>
             <button type="submit" class="btn danger">撤销此批次</button>
           </form>
+          {% endif %}
         {% endif %}
       </article>
     {% endfor %}
@@ -226,7 +318,11 @@
 
 <footer class="foot">
   <span>金额按整数分存储与计算，页面展示时统一换算成元（保留两位小数）。</span>
-  <span><a href="{{ url_for('api_state') }}">JSON 状态</a> · <a href="{{ url_for('api_attempts') }}">恢复记录</a></span>
+  <span>
+    <a href="{{ url_for('api_state') }}">JSON 状态</a> ·
+    <a href="{{ url_for('api_closings') }}">关账记录</a> ·
+    <a href="{{ url_for('api_attempts') }}">恢复记录</a>
+  </span>
 </footer>
 
 <script src="{{ url_for('static', filename='app.js') }}"></script>

@@ -27,7 +27,9 @@ body {
   gap: 16px;
   padding: 20px 28px;
   border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
 }
+.topbar > div:last-child { display: flex; gap: 10px; flex-wrap: wrap; }
 h1 { margin: 0; font-size: 24px; letter-spacing: 0.02em; }
 .sub { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
 .status-pill {
@@ -147,6 +149,11 @@ fieldset.field { border: 1px solid var(--line); border-radius: 10px; padding: 10
 .result-message { margin: 0 0 12px; }
 .result-detail { background: rgba(255,107,107,.08); border: 1px solid rgba(255,107,107,.35); border-radius: 10px; padding: 10px 14px; font-size: 14px; }
 .neg-list { margin: 8px 0 0; padding-left: 20px; }
+
+.closing-list { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 12px; }
+.closing-list h3 { margin: 0 0 8px; font-size: 13px; font-weight: 500; }
+.badge.closing-badge { color: #c9b6ff; border-color: rgba(150,120,255,.55); background: rgba(150,120,255,.12); }
+.frozen-note { color: #c9b6ff; margin: 10px 0 0; }
 
 .foot {
   padding: 22px 28px 32px;
